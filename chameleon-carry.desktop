@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Chameleon Carry
+GenericName=Desktop Settings Backup
+Comment=Back up your Plasma desktop and bring it to another PC
+Exec=chameleon-carry
+Icon=chameleon-carry
+Terminal=false
+Categories=System;Utility;Qt;
+Keywords=chameleon;carry;backup;restore;transfer;migrate;panels;widgets;settings;plasma;
+StartupNotify=true
