@@ -7,6 +7,7 @@ Restoring saves the current settings first, so a restore can be undone.
 """
 import json
 import os
+import shlex
 import posixpath
 import re
 import shutil
@@ -20,9 +21,10 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, unquote
+from xml.etree import ElementTree
 
 APP_NAME = "Chameleon Carry"
-VERSION = "0.1"
+VERSION = "0.2"
 FORMAT = 1
 
 
@@ -71,7 +73,13 @@ CATEGORIES = (
              "Keyboard layouts, mouse and touchpad settings, language and formats.",
              (".config/kxkbrc", ".config/kcminputrc", ".config/plasma-localerc", ".config/ktimezonedrc")),
 )
+# Not files: a list of the apps you installed, to reinstall them on the new PC
+SOFTWARE = Category("software", "Your installed apps",
+                    "A list of the apps you installed yourself (openSUSE packages and Flatpaks), to reinstall them.",
+                    ())
+CATEGORIES = CATEGORIES + (SOFTWARE,)
 BY_KEY = {c.key: c for c in CATEGORIES}
+FILE_KEYS = tuple(c.key for c in CATEGORIES if c.paths)
 
 # Never in a backup, even inside a folder that is: caches, locks, secrets
 SKIP_NAMES = {"icon-theme.cache", ".directory.lock"}
@@ -85,6 +93,7 @@ WALLPAPER_SOURCES = {".config/plasma-org.kde.plasma.desktop-appletsrc": "panels"
 FAVORITES_AGENT = "org.kde.plasma.favorites"
 ACTIVITY_DB = ".local/share/kactivitymanagerd/resources/database"
 LINKS_MEMBER = "extra/favorites.json"
+SOFTWARE_MEMBER = "extra/software.json"
 
 
 # ----- what belongs where -----
@@ -147,6 +156,49 @@ def human_size(size: int) -> str:
         if size >= scale:
             return f"{size / scale:.1f} {unit}"
     return f"{size} bytes"
+
+
+# ----- the log -----
+LOG_LIMIT = 1_000_000
+
+
+def log_file(base: Path | None = None) -> Path:
+    """~/.local/state/chameleon-carry/carry.log (the standard place for app logs)."""
+    state = os.environ.get("XDG_STATE_HOME") if base is None else None
+    return Path(state or (base or home()) / ".local/state") / "chameleon-carry" / "carry.log"
+
+
+def write_log(title: str, lines=(), base: Path | None = None) -> None:
+    path = log_file(base)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size > LOG_LIMIT:
+            os.replace(path, path.with_name("carry.log.1"))     # keep one older log
+        with path.open("a", encoding="utf-8") as log:
+            log.write(f"=== {time.strftime('%Y-%m-%d %H:%M:%S')}  {title}\n")
+            for line in lines:
+                log.write(f"    {line}\n")
+            log.write("\n")
+    except OSError:
+        pass
+
+
+def summarize_files(rels: list[str]) -> list[str]:
+    """Settings files one per line; files inside folders (themes, fonts) counted per folder."""
+    folders: dict[str, int] = {}
+    singles = []
+    for rel in rels:
+        key = category_of(rel)
+        folder = next((p for p in BY_KEY[key].paths if p.endswith("/") and rel.startswith(p)), None) if key else None
+        if folder:
+            folders[folder] = folders.get(folder, 0) + 1
+        else:
+            singles.append(rel)
+    return [f"~/{r}" for r in singles] + [f"~/{f} ({n} file{'s' if n != 1 else ''})" for f, n in folders.items()]
+
+
+def part_names(keys) -> str:
+    return ", ".join(BY_KEY[k].title for k in keys if k in BY_KEY)
 
 
 # ----- KDE config files -----
@@ -250,6 +302,7 @@ def create_backup(keys: list[str], destination: Path, extra: dict | None = None,
     """Write a backup of these categories; returns its manifest."""
     base = base or home()
     rels = collect(keys, base)
+    software: dict = {}
     manifest = {
         "format": FORMAT, "app": APP_NAME, "version": VERSION, "created": time.strftime("%Y-%m-%d %H:%M"),
         "host": socket.gethostname().split(".")[0], "home": str(base), "plasma": plasma_version(),
@@ -277,6 +330,12 @@ def create_backup(keys: list[str], destination: Path, extra: dict | None = None,
                     member = f"wallpapers/{number}/{path.name}"
                     tar.add(path, arcname=member)
                     manifest["wallpapers"].append({"original": image, "member": member, "category": key})
+        if SOFTWARE.key in keys:
+            software = gather_software()
+            data = json.dumps(software, indent=1).encode()
+            info = tarfile.TarInfo(SOFTWARE_MEMBER)
+            info.size, info.mtime = len(data), int(time.time())
+            tar.addfile(info, _bytes_io(data))
         if "panels" in keys:
             data = json.dumps(read_favorites(base)).encode()
             info = tarfile.TarInfo(LINKS_MEMBER)
@@ -287,12 +346,298 @@ def create_backup(keys: list[str], destination: Path, extra: dict | None = None,
         info.size, info.mtime = len(data), int(time.time())
         tar.addfile(info, _bytes_io(data))
     os.replace(partial, destination)
+    if not manifest.get("undo"):
+        lines = [f"File: {destination} ({human_size(destination.stat().st_size)})", f"Parts: {part_names(keys)}",
+                 f"{len(rels)} file{'s' if len(rels) != 1 else ''}"]
+        lines += [f"Wallpaper: {w['original']}" for w in manifest["wallpapers"]]
+        if software:
+            lines.append(f"App list: {len(software.get('packages', []))} openSUSE packages, "
+                         f"{len(software.get('flatpaks', []))} Flatpak apps")
+        write_log("Backup saved", lines, base)
     return manifest
 
 
 def _bytes_io(data: bytes):
     import io
     return io.BytesIO(data)
+
+
+# ----- your installed apps -----
+# Names and addresses from a backup end up in commands: only these shapes are accepted
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+._-]{0,127}$")
+# ($ for $releasever in Leap repository addresses; arguments are quoted anyway)
+URL_RE = re.compile(r"^https?://[A-Za-z0-9._~:/?#@&=+,%$-]+$")
+# Hardware-specific packages: they belong to the old PC, not to the person
+HARDWARE_RE = re.compile(r"^(kernel-|ucode-|patterns-|xf86-video-|nvidia|virtualbox-guest|open-vm-tools)"
+                         r"|-kmp-|firmware")
+FLATHUB_URL = "https://dl.flathub.org/repo/"
+FLATHUB_REPO_FILE = "https://dl.flathub.org/repo/flathub.flatpakrepo"
+
+
+def run_out(args: list[str], timeout: int = 120) -> str:
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def os_release() -> dict[str, str]:
+    info = {}
+    for path in ("/etc/os-release", "/usr/lib/os-release"):
+        try:
+            for line in Path(path).read_text().splitlines():
+                if "=" in line:
+                    key, value = line.split("=", 1)
+                    info[key] = value.strip().strip('"')
+            break
+        except OSError:
+            continue
+    return {k: info.get(k, "") for k in ("ID", "VERSION_ID", "PRETTY_NAME")}
+
+
+def same_system(a: dict, b: dict) -> bool:
+    """Repositories fit both PCs: same distribution, and for Leap the same version."""
+    if not a.get("ID") or a.get("ID") != b.get("ID"):
+        return False
+    return a["ID"] in ("opensuse-tumbleweed", "opensuse-slowroll") or a.get("VERSION_ID") == b.get("VERSION_ID")
+
+
+def zypper_repos() -> list[dict[str, str]]:
+    try:
+        root = ElementTree.fromstring(run_out(["zypper", "--no-refresh", "-q", "--xmlout", "repos", "--uri"]))
+    except ElementTree.ParseError:
+        return []
+    repos = []
+    for repo in root.iter("repo"):
+        url = repo.findtext("url") or ""
+        repos.append({"alias": repo.get("alias", ""), "name": repo.get("name", ""), "url": url.strip(),
+                      "enabled": repo.get("enabled") == "1"})
+    return repos
+
+
+def normal_url(url: str) -> str:
+    url = url.strip().lower().rstrip("/")
+    url = re.sub(r"^https://", "http://", url)
+    return url.replace("://cdn.opensuse.org/", "://download.opensuse.org/")
+
+
+def parse_user_packages(text: str) -> list[dict[str, str]]:
+    """'zypper packages --userinstalled': S | Repository | Name | Version | Arch."""
+    found = {}
+    for line in text.splitlines():
+        cols = [c.strip() for c in line.split("|")]
+        if len(cols) < 5 or not cols[0].startswith("i") or cols[2] == "Name":
+            continue
+        name, repo = cols[2], cols[1]
+        if NAME_RE.match(name) and not HARDWARE_RE.search(name):
+            found.setdefault(name, repo)
+    return [{"name": n, "repo": r} for n, r in sorted(found.items())]
+
+
+def desktop_titles() -> dict[str, str]:
+    """Package -> the name of its app in the menu, for packages that have one."""
+    titles: dict[str, str] = {}
+    out = run_out(["rpm", "-qa", "--qf", "[%{=NAME}\t%{FILENAMES}\n]"])
+    for line in out.splitlines():
+        package, _, path = line.partition("\t")
+        if not re.fullmatch(r"/usr/share/applications/[^/]+\.desktop", path) or package in titles:
+            continue
+        entry = read_kconfig(Path(path)).get("Desktop Entry", {})
+        if entry.get("NoDisplay") == "true" or entry.get("Hidden") == "true" or not entry.get("Name"):
+            continue
+        titles[package] = entry["Name"]
+    return titles
+
+
+def parse_columns(text: str, count: int) -> list[list[str]]:
+    rows = []
+    for line in text.splitlines():
+        cols = line.split("\t")
+        if len(cols) >= count:
+            rows.append([c.strip() for c in cols[:count]])
+    return rows
+
+
+def flatpak_installation(options: str) -> str:
+    return "user" if "user" in options.split(",") else "system"
+
+
+def gather_software() -> dict:
+    """The apps you installed yourself: openSUSE packages (with their repositories) and Flatpak apps."""
+    packages = parse_user_packages(run_out(["zypper", "--no-refresh", "-q", "packages", "--userinstalled"]))
+    titles = desktop_titles()
+    for package in packages:
+        if package["name"] in titles:
+            package["title"] = titles[package["name"]]
+    repos = {r["name"]: r["url"] for r in zypper_repos() if r["name"]}
+    used = sorted({p["repo"] for p in packages if p["repo"] in repos})
+    flatpaks, remotes = [], []
+    if shutil.which("flatpak"):
+        for app_id, name, origin, installation in parse_columns(
+                run_out(["flatpak", "list", "--app", "--columns=application,name,origin,installation"]), 4):
+            flatpaks.append({"id": app_id, "name": name, "origin": origin, "installation": installation})
+        for name, url, options in parse_columns(run_out(["flatpak", "remotes", "--columns=name,url,options"]), 3):
+            remotes.append({"name": name, "url": url, "installation": flatpak_installation(options)})
+    return {"os": os_release(), "packages": packages, "repos": [{"name": n, "url": repos[n]} for n in used],
+            "flatpaks": flatpaks, "remotes": remotes}
+
+
+@dataclass
+class AppChoice:
+    kind: str                   # "app" (package with a menu entry), "package" or "flatpak"
+    name: str                   # package name or Flatpak ID
+    title: str
+    detail: str = ""
+    enabled: bool = True
+    checked: bool = True
+    repo: tuple[str, str] | None = None     # (name, URL) of a repository to add first
+    remote: str = ""
+    installation: str = "system"
+    add_flathub: bool = False
+
+
+def package_status(names: list[str]) -> dict[str, str]:
+    """name -> 'installed' or 'available' in this PC's repositories (missing names are left out).
+
+    One search for every package is much faster than searching for each name."""
+    wanted = set(names)
+    status: dict[str, str] = {}
+    out = run_out(["zypper", "--no-refresh", "-q", "--xmlout", "search", "-t", "package"], timeout=300)
+    try:
+        root = ElementTree.fromstring(out)
+    except ElementTree.ParseError:
+        return status
+    for item in root.iter("solvable"):
+        name = item.get("name", "")
+        if name not in wanted:
+            continue
+        if item.get("status") == "installed":
+            status[name] = "installed"
+        else:
+            status.setdefault(name, "available")
+    return status
+
+
+def plan_reinstall(software: dict) -> tuple[list[AppChoice], list[str]]:
+    """What the backup's app list means on this PC: the apps it is missing, and whether each can be installed."""
+    choices: list[AppChoice] = []
+    notes: list[str] = []
+    old_repos = {r.get("name"): r.get("url", "") for r in software.get("repos", [])}
+    here_urls = {normal_url(r["url"]) for r in zypper_repos() if r["enabled"]}
+    fits = same_system(software.get("os", {}), os_release())
+    packages = [p for p in software.get("packages", []) if NAME_RE.match(str(p.get("name", "")))]
+    status = package_status([p["name"] for p in packages]) if packages else {}
+    installed = 0
+    for package in packages:
+        name, title = package["name"], str(package.get("title") or "")
+        state = status.get(name)
+        if state == "installed":
+            installed += 1
+            continue
+        choice = AppChoice("app" if title else "package", name, title or name, checked=bool(title))
+        if state != "available":
+            repo_name = str(package.get("repo", ""))
+            url = old_repos.get(repo_name, "")
+            if url and URL_RE.match(url) and fits and normal_url(url) not in here_urls:
+                choice.repo = (repo_name, url)
+                choice.detail = f"adds the repository \u201c{repo_name}\u201d"
+            else:
+                choice.enabled = choice.checked = False
+                choice.detail = ("not in this PC's repositories" if fits
+                                 else f"from a repository for {software.get('os', {}).get('PRETTY_NAME') or 'another system'}")
+        choices.append(choice)
+    if installed:
+        notes.append(f"{installed} of your openSUSE packages are already installed here.")
+
+    flatpaks = [f for f in software.get("flatpaks", []) if NAME_RE.match(str(f.get("id", "")))
+                and NAME_RE.match(str(f.get("origin", "")))]
+    if flatpaks:
+        have_flatpak = bool(shutil.which("flatpak"))
+        here_apps = {row[0] for row in parse_columns(run_out(["flatpak", "list", "--app", "--columns=application"]),
+                                                     1)} if have_flatpak else set()
+        here_remotes = {(row[0], flatpak_installation(row[1])) for row in parse_columns(
+            run_out(["flatpak", "remotes", "--columns=name,options"]), 2)} if have_flatpak else set()
+        old_remotes = {(r.get("name"), r.get("installation")): r.get("url", "") for r in software.get("remotes", [])}
+        already = 0
+        for app in flatpaks:
+            if app["id"] in here_apps:
+                already += 1
+                continue
+            installation = "user" if app.get("installation") == "user" else "system"
+            choice = AppChoice("flatpak", app["id"], str(app.get("name") or app["id"]), remote=app["origin"],
+                               installation=installation)
+            if not have_flatpak:
+                choice.enabled = choice.checked = False
+                choice.detail = "Flatpak isn't installed here (sudo zypper install flatpak)"
+            elif (app["origin"], installation) not in here_remotes:
+                if old_remotes.get((app["origin"], installation), "").rstrip("/") + "/" == FLATHUB_URL:
+                    choice.add_flathub = True
+                    choice.detail = "adds Flathub"
+                else:
+                    choice.enabled = choice.checked = False
+                    choice.detail = f"the \u201c{app['origin']}\u201d Flatpak source isn't set up here"
+            choices.append(choice)
+        if already:
+            notes.append(f"{already} of your Flatpak apps are already installed here.")
+    return choices, notes
+
+
+def reinstall_script(choices: list[AppChoice], log_path: Path | None = None) -> str:
+    """A shell script that installs the chosen apps, showing each command; zypper and flatpak ask before changing."""
+    q = shlex.quote
+    picked = [c for c in choices if c.enabled and c.checked]
+    commands: list[str] = []
+    repos = list(dict.fromkeys(c.repo for c in picked if c.repo))
+    for name, url in repos:
+        if not name or any(ord(ch) < 32 for ch in name) or not URL_RE.match(url):
+            continue
+        alias = "carry-" + (re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "repo")
+        commands.append(f"sudo zypper addrepo --refresh --name {q(name)} {q(url)} {q(alias)}")
+    if repos:
+        commands.append("sudo zypper refresh")
+    packages = [c.name for c in picked if c.kind in ("app", "package") and NAME_RE.match(c.name)]
+    if packages:
+        commands.append("sudo zypper install " + " ".join(q(n) for n in packages))
+    flatpaks = [c for c in picked if c.kind == "flatpak" and NAME_RE.match(c.name) and NAME_RE.match(c.remote)]
+    for installation in ("system", "user"):
+        if any(c.add_flathub and c.installation == installation for c in flatpaks):
+            commands.append(f"flatpak remote-add --if-not-exists --{installation} flathub {FLATHUB_REPO_FILE}")
+        for remote in dict.fromkeys(c.remote for c in flatpaks if c.installation == installation):
+            ids = [c.name for c in flatpaks if c.installation == installation and c.remote == remote]
+            commands.append(f"flatpak install --{installation} {q(remote)} " + " ".join(q(i) for i in ids))
+    lines = ["#!/bin/bash", "# Made by Chameleon Carry: reinstalls the apps you chose", "echo 'Chameleon Carry: "
+             "reinstalling your apps. Answer the questions below; your password may be asked for.'"]
+    if log_path:
+        lines += [f"LOG={q(str(log_path))}",
+                  'printf \'=== %s  Reinstall apps (terminal)\\n\' "$(date \'+%Y-%m-%d %H:%M:%S\')" >> "$LOG"']
+    for command in commands:
+        lines += ["echo", f"echo {q('$ ' + command)}", command]
+        if log_path:
+            lines += ["status=$?",
+                      'printf \'    %s  exit %s: %s\\n\' "$(date \'+%H:%M:%S\')" "$status" ' + q(command) + ' >> "$LOG"']
+    if log_path:
+        lines.append('printf \'\\n\' >> "$LOG"')
+    lines += ["echo", "read -r -p 'Finished. Press Enter to close this window. ' _", ""]
+    return "\n".join(lines)
+
+
+def terminal_command(argv: list[str]) -> list[str] | None:
+    """A terminal that runs argv and stays attached until it closes."""
+    for program, prefix in (("konsole", ["--nofork", "-e"]), ("gnome-terminal", ["--wait", "--"]),
+                            ("kgx", ["--"]), ("xfce4-terminal", ["--disable-server", "-x"]), ("xterm", ["-e"])):
+        if shutil.which(program):
+            return [program, *prefix, *argv]
+    return None
+
+
+def read_software(path: Path) -> dict:
+    try:
+        with tarfile.open(path, "r:gz") as tar:
+            member = tar.extractfile(SOFTWARE_MEMBER)
+            data = json.loads(member.read()) if member else {}
+    except (OSError, tarfile.TarError, KeyError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 # ----- reading a backup -----
@@ -435,14 +780,45 @@ def undo_file(base: Path | None = None) -> Path:
 
 def restore_backup(path: Path, keys: list[str], make_undo: bool = True, desktop: Desktop | None = None,
                    base: Path | None = None, log=print) -> dict:
-    """Restore these categories from a backup. Returns {"missing": [...], "problems": [...], "files": n}."""
+    """Restore these categories from a backup, and log it. Returns {"missing", "problems", "files", ...}."""
     base = base or home()
+    title = "Restore" if make_undo else "Undo of the last restore"
+    try:
+        result = _restore_backup(path, keys, make_undo, desktop, base, log)
+    except Exception as error:
+        write_log(f"{title} FAILED", [f"Backup: {path}", f"Error: {error}"], base)
+        raise
+    manifest = result["manifest"]
+    lines = [f"Backup: {path} (from {manifest.get('host', '?')}, {manifest.get('created', '?')}, "
+             f"Plasma {manifest.get('plasma') or '?'})", f"Parts: {part_names(result['keys'])}"]
+    if result["undo_saved"]:
+        lines.append(f"Settings before the restore saved for Undo: {result['undo_saved']}")
+    count = len(result["restored"])
+    lines.append(f"Restored {count} file{'s' if count != 1 else ''}:")
+    lines += ["  " + line for line in summarize_files(result["restored"])]
+    lines += [f"Wallpaper: {old} -> {new}" for old, new in result["moved"].items()]
+    if result["favorites"] is not None:
+        lines.append(f"Menu favorites: {result['favorites']}")
+    lines += [f"Removed (added by the restore being undone): ~/{rel}" for rel in result["removed"]]
+    lines += [f"Problem: {p}" for p in result["problems"]]
+    lines += [f"Missing on this PC: {m}" for m in result["missing"]]
+    write_log(title, lines, base)
+    return result
+
+
+def _restore_backup(path: Path, keys: list[str], make_undo: bool, desktop: Desktop | None, base: Path,
+                    log) -> dict:
     manifest = read_manifest(path)
     keys = [k for k in keys if k in manifest["categories"]]
     if not keys:
         raise BackupError("Nothing to restore: choose at least one part of the backup.")
     desktop = desktop or Desktop()
     problems: list[str] = []
+    restored: list[str] = []
+    removed: list[str] = []
+    favorites: int | None = None
+    undo_saved = ""
+    moved: dict[str, str] = {}
     with tempfile.TemporaryDirectory(prefix="chameleon-carry-") as scratch, tarfile.open(path, "r:gz") as tar:
         scratch_dir = Path(scratch)
         wanted = {w["member"]: w for w in manifest.get("wallpapers", []) if w.get("category") in keys}
@@ -469,11 +845,11 @@ def restore_backup(path: Path, keys: list[str], make_undo: bool = True, desktop:
             log("Saving your current settings, for Undo…")
             created = [rel for rel in files if not (base / rel).exists() and not (base / rel).is_symlink()]
             create_backup(keys, undo_file(base), {"created": created, "undo": True}, wallpapers=False, base=base)
+            undo_saved = str(undo_file(base))
 
         log("Stopping the desktop for a moment…")
         desktop.stop(activities="panels" in keys)
         try:
-            moved: dict[str, str] = {}
             if wanted:
                 folder = base / ".local/share/wallpapers/Chameleon Carry"
                 folder.mkdir(parents=True, exist_ok=True)
@@ -497,6 +873,7 @@ def restore_backup(path: Path, keys: list[str], make_undo: bool = True, desktop:
                         if target.is_symlink() or target.is_file():
                             target.unlink()
                         os.symlink(os.readlink(source), target)
+                        restored.append(rel)
                         continue
                     if target.is_dir() and not target.is_symlink():
                         problems.append(f"Skipped {rel}: a folder has that name here")
@@ -515,6 +892,7 @@ def restore_backup(path: Path, keys: list[str], make_undo: bool = True, desktop:
                     if target.is_symlink():
                         target.unlink()
                     os.replace(partial, target)
+                    restored.append(rel)
                 except OSError as error:
                     problems.append(f"Couldn't restore {rel}: {error.strerror or error}")
             links = scratch_dir / LINKS_MEMBER
@@ -522,7 +900,9 @@ def restore_backup(path: Path, keys: list[str], make_undo: bool = True, desktop:
                 try:
                     rows = json.loads(links.read_text())
                     rows = [[rewrite_text(c, old_home, str(base), moved) for c in r] for r in rows]
-                    if not write_favorites(rows, base):
+                    if write_favorites(rows, base):
+                        favorites = len(rows)
+                    else:
                         problems.append("Menu favorites couldn't be restored (no activity database yet).")
                 except ValueError:
                     problems.append("Menu favorites in the backup are damaged.")
@@ -531,13 +911,15 @@ def restore_backup(path: Path, keys: list[str], make_undo: bool = True, desktop:
                     target = base / rel
                     if category_of(rel) in keys and (target.is_file() or target.is_symlink()):
                         target.unlink()
+                        removed.append(rel)
         finally:
             log("Starting the desktop again…")
             desktop.start()
     if "fonts" in keys and desktop.enabled and shutil.which("fc-cache"):
         subprocess.Popen(["fc-cache"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return {"missing": missing_pieces(base) if "panels" in keys or "appearance" in keys else [],
-            "problems": problems, "files": len(files)}
+            "problems": problems, "files": len(restored), "restored": restored, "removed": removed,
+            "moved": moved, "favorites": favorites, "undo_saved": undo_saved, "manifest": manifest, "keys": keys}
 
 
 def _same_file(a: Path, b: Path) -> bool:
@@ -551,10 +933,13 @@ def _same_file(a: Path, b: Path) -> bool:
 def run_gui() -> int:
     from PyQt6.QtCore import QThread, pyqtSignal
     from PyQt6.QtDBus import QDBusConnection, QDBusInterface
-    from PyQt6.QtGui import QIcon
+    from PyQt6.QtCore import QUrl
+    from PyQt6.QtGui import QDesktopServices, QIcon, QTextCursor
+    from PyQt6.QtCore import QProcess, Qt
     from PyQt6.QtWidgets import (
-        QApplication, QCheckBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
-        QProgressBar, QPushButton, QTabWidget, QVBoxLayout, QWidget,
+        QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
+        QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QTabWidget, QTreeWidget,
+        QTreeWidgetItem, QVBoxLayout, QWidget,
     )
 
     class Worker(QThread):
@@ -576,6 +961,58 @@ def run_gui() -> int:
         label.setWordWrap(True)
         label.setStyleSheet("color: palette(placeholder-text);")
         return label
+
+    class ReinstallDialog(QDialog):
+        """The apps from the backup that this PC is missing, to tick and install."""
+
+        def __init__(self, parent: QWidget, choices: list[AppChoice], notes: list[str]) -> None:
+            super().__init__(parent)
+            self.setWindowTitle("Reinstall Your Apps")
+            self.resize(640, 560)
+            self.choices = choices
+            layout = QVBoxLayout(self)
+            layout.addWidget(QLabel("These apps from the backup aren't installed on this PC. Tick the ones you want:"))
+            self.tree = QTreeWidget()
+            self.tree.setHeaderLabels(["App", "Note"])
+            self.tree.setColumnWidth(0, 330)
+            self.items: list[tuple[QTreeWidgetItem, AppChoice]] = []
+            groups = (("app", "Apps (openSUSE packages)"), ("flatpak", "Flatpak apps"),
+                      ("package", "Other packages (tools, libraries)"))
+            for kind, heading in groups:
+                members = [c for c in choices if c.kind == kind]
+                if not members:
+                    continue
+                group = QTreeWidgetItem(self.tree, [f"{heading} ({len(members)})"])
+                group.setFlags(group.flags() | Qt.ItemFlag.ItemIsAutoTristate | Qt.ItemFlag.ItemIsUserCheckable)
+                for choice in sorted(members, key=lambda c: c.title.lower()):
+                    label = choice.title if choice.title == choice.name else f"{choice.title} ({choice.name})"
+                    item = QTreeWidgetItem(group, [label, choice.detail])
+                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    item.setCheckState(0, Qt.CheckState.Checked if choice.checked else Qt.CheckState.Unchecked)
+                    if not choice.enabled:
+                        item.setDisabled(True)
+                    self.items.append((item, choice))
+                group.setExpanded(kind != "package")
+            layout.addWidget(self.tree, 1)
+            if not choices:
+                layout.addWidget(QLabel("Nothing to do: every app in the backup is already installed here."))
+            for note in notes:
+                layout.addWidget(muted(note))
+            layout.addWidget(muted("The installs run in a terminal window, where zypper and Flatpak show what they "
+                                   "will do and ask before changing anything. A repository that's added asks you to "
+                                   "trust its signing key."))
+            buttons = QDialogButtonBox()
+            self.install_button = buttons.addButton("Install Selected", QDialogButtonBox.ButtonRole.AcceptRole)
+            self.install_button.setEnabled(any(c.enabled for c in choices))
+            buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
+            buttons.accepted.connect(self.accept)
+            buttons.rejected.connect(self.reject)
+            layout.addWidget(buttons)
+
+        def picked(self) -> list[AppChoice]:
+            for item, choice in self.items:
+                choice.checked = item.checkState(0) == Qt.CheckState.Checked and choice.enabled
+            return [c for c in self.choices if c.checked]
 
     class CarryWindow(QMainWindow):
         def __init__(self) -> None:
@@ -603,6 +1040,7 @@ def run_gui() -> int:
             outer.addWidget(self.tabs, 1)
             self.tabs.addTab(self.backup_page(), "Back Up")
             self.tabs.addTab(self.restore_page(), "Restore")
+            self.tabs.addTab(self.log_page(), "Log")
 
             self.progress = QProgressBar()
             self.progress.setRange(0, 0)
@@ -615,14 +1053,51 @@ def run_gui() -> int:
                                   "passwords, KDE Connect keys, recent-files history or monitor layouts"))
             self.refresh_undo()
 
+        def log_page(self) -> QWidget:
+            page = QWidget()
+            layout = QVBoxLayout(page)
+            layout.addWidget(muted("Every backup, restore, undo and app reinstall is recorded here, with file and "
+                                   "app names only."))
+            path_label = QLabel(str(log_file()))
+            path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            layout.addWidget(path_label)
+            row = QHBoxLayout()
+            self.log_button = QPushButton("Show Log")
+            self.log_button.clicked.connect(self.show_log)
+            row.addWidget(self.log_button)
+            folder = QPushButton("Open Folder")
+            folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_file().parent))))
+            row.addWidget(folder)
+            row.addStretch(1)
+            layout.addLayout(row)
+            self.log_view = QPlainTextEdit()
+            self.log_view.setReadOnly(True)
+            self.log_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+            self.log_view.hide()
+            layout.addWidget(self.log_view, 1)
+            self.log_spacer = QWidget()
+            layout.addWidget(self.log_spacer, 1)
+            return page
+
+        def show_log(self) -> None:
+            try:
+                text = log_file().read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = "Nothing logged yet."
+            self.log_view.setPlainText(text)
+            self.log_view.moveCursor(QTextCursor.MoveOperation.End)
+            self.log_view.show()
+            self.log_spacer.hide()
+            self.log_button.setText("Refresh")
+
         # ----- pages -----
-        def category_grid(self, sizes: dict[str, str] | None) -> tuple[QFrame, dict[str, QCheckBox]]:
+        def category_grid(self, sizes: dict[str, str] | None, keys) -> tuple[QFrame, dict[str, QCheckBox]]:
             frame = QFrame()
             frame.setFrameShape(QFrame.Shape.StyledPanel)
             grid = QGridLayout(frame)
             grid.setColumnStretch(1, 1)
             boxes = {}
-            for row, category in enumerate(CATEGORIES):
+            for row, category in enumerate(BY_KEY[k] for k in keys):
                 box = QCheckBox(category.title)
                 box.setChecked(True)
                 boxes[category.key] = box
@@ -638,8 +1113,9 @@ def run_gui() -> int:
             page = QWidget()
             layout = QVBoxLayout(page)
             layout.addWidget(QLabel("Choose what to take along:"))
-            sizes = {c.key: human_size(size_of(collect([c.key]))) for c in CATEGORIES}
-            frame, self.backup_boxes = self.category_grid(sizes)
+            sizes = {k: human_size(size_of(collect([k]))) for k in FILE_KEYS}
+            sizes[SOFTWARE.key] = "a list"
+            frame, self.backup_boxes = self.category_grid(sizes, [c.key for c in CATEGORIES])
             layout.addWidget(frame)
             layout.addWidget(muted("Wallpapers you picked from your own folders are included. Widgets and themes "
                                    "installed as system packages aren't copied: the restore lists any that the "
@@ -665,7 +1141,7 @@ def run_gui() -> int:
             self.backup_label.setWordWrap(True)
             row.addWidget(self.backup_label, 1)
             layout.addLayout(row)
-            self.restore_frame, self.restore_boxes = self.category_grid(None)
+            self.restore_frame, self.restore_boxes = self.category_grid(None, FILE_KEYS)
             self.restore_frame.setEnabled(False)
             layout.addWidget(self.restore_frame)
             self.warning = QLabel()
@@ -682,6 +1158,11 @@ def run_gui() -> int:
             self.undo_button.clicked.connect(self.undo_restore)
             buttons.addWidget(self.undo_button)
             buttons.addStretch(1)
+            self.apps_button = QPushButton("Reinstall Apps…")
+            self.apps_button.setEnabled(False)
+            self.apps_button.setToolTip("Install the apps from the backup that this PC doesn't have")
+            self.apps_button.clicked.connect(self.reinstall_apps)
+            buttons.addWidget(self.apps_button)
             self.restore_button = QPushButton("Restore…")
             self.restore_button.setEnabled(False)
             self.restore_button.clicked.connect(self.confirm_restore)
@@ -697,7 +1178,10 @@ def run_gui() -> int:
             self.progress.setVisible(busy)
             for widget in (self.save_button, self.open_button, self.tabs.tabBar()):
                 widget.setEnabled(not busy)
-            self.restore_button.setEnabled(not busy and self.manifest is not None)
+            self.restore_button.setEnabled(not busy and self.manifest is not None and bool(
+                set(self.manifest["categories"]) & set(FILE_KEYS)))
+            self.apps_button.setEnabled(not busy and self.manifest is not None
+                                        and SOFTWARE.key in self.manifest["categories"])
             self.refresh_undo()
 
         def refresh_undo(self) -> None:
@@ -737,6 +1221,7 @@ def run_gui() -> int:
                 self.set_busy(False)
                 if error:
                     self.status.setText("")
+                    write_log("Backup FAILED", [f"File: {path}", f"Error: {error}"])
                     QMessageBox.critical(self, APP_NAME, f"The backup failed: {error}")
                     return
                 size = human_size(path.stat().st_size)
@@ -771,7 +1256,63 @@ def run_gui() -> int:
                 self.warning.show()
             else:
                 self.warning.hide()
-            self.restore_button.setEnabled(True)
+            self.set_busy(False)
+
+        def reinstall_apps(self) -> None:
+            path = self.backup_path
+            if path is None:
+                return
+
+            def work(log):
+                log("Checking which of your apps this PC is missing…")
+                software = read_software(path)
+                if not software:
+                    raise BackupError("The app list in this backup is missing or damaged.")
+                return plan_reinstall(software)
+
+            def finished(result, error):
+                self.set_busy(False)
+                self.status.setText("")
+                if error:
+                    write_log("Reinstall apps FAILED", [f"Backup: {path}", f"Error: {error}"])
+                    QMessageBox.critical(self, APP_NAME, f"Couldn't read the app list: {error}")
+                    return
+                choices, notes = result
+                dialog = ReinstallDialog(self, choices, notes)
+                if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.picked():
+                    return
+                self.run_reinstall(choices)
+            self.start(work, finished)
+
+        def run_reinstall(self, choices: list[AppChoice]) -> None:
+            picked = [c for c in choices if c.enabled and c.checked]
+            lines = [f"Backup: {self.backup_path}", f"Chose {len(picked)} apps:"]
+            lines += [f"  {c.title} ({c.name}, {'Flatpak ' + c.installation if c.kind == 'flatpak' else 'openSUSE'})"
+                      + (f" - {c.detail}" if c.detail else "") for c in picked]
+            lines.append("The results of each command are logged below when the terminal window finishes.")
+            write_log("Reinstall apps", lines)
+            script = reinstall_script(choices, log_file())
+            folder = Path(os.environ.get("XDG_CACHE_HOME") or home() / ".cache") / "chameleon-carry"
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / "reinstall-apps.sh"
+            path.write_text(script, encoding="utf-8")
+            path.chmod(0o700)
+            command = terminal_command(["bash", str(path)])
+            if command and QProcess.startDetached(command[0], command[1:]):
+                self.status.setText("The installs are running in the terminal window.")
+                return
+            dialog = QDialog(self)
+            dialog.setWindowTitle("Reinstall Your Apps")
+            dialog.resize(640, 400)
+            layout = QVBoxLayout(dialog)
+            layout.addWidget(QLabel("No terminal program was found. Run these commands in a terminal:"))
+            text = QPlainTextEdit(script)
+            text.setReadOnly(True)
+            layout.addWidget(text)
+            close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+            close.rejected.connect(dialog.reject)
+            layout.addWidget(close)
+            dialog.exec()
 
         def confirm_restore(self) -> None:
             keys = [k for k, box in self.restore_boxes.items() if box.isChecked() and box.isEnabled()]

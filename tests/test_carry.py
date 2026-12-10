@@ -79,7 +79,7 @@ class CarryTests(unittest.TestCase):
             return tar.getnames()
 
     def test_collect_and_categories(self):
-        rels = carry.collect([c.key for c in carry.CATEGORIES], self.old)
+        rels = carry.collect(list(carry.FILE_KEYS), self.old)
         self.assertIn(".local/share/icons/MyIcons/link.theme", rels)
         self.assertIn(".local/share/applications/net.local.mycmd.desktop", rels)
         self.assertNotIn(".local/share/applications/other.desktop", rels)
@@ -102,7 +102,7 @@ class CarryTests(unittest.TestCase):
         self.assertEqual(links, [[":global", "org.kde.plasma.favorites.applications", "applications:a.desktop"]])
 
     def test_restore_to_new_user_and_undo(self):
-        carry.create_backup([c.key for c in carry.CATEGORIES], self.backup, base=self.old)
+        carry.create_backup(list(carry.FILE_KEYS), self.backup, base=self.old)
         write(self.new, ".config/kwinrc", "[Desktops]\nNumber=1\n")
         result = carry.restore_backup(self.backup, ["panels", "appearance", "windows", "shortcuts", "apps"],
                                       base=self.new, log=lambda _m: None)
@@ -130,6 +130,31 @@ class CarryTests(unittest.TestCase):
         self.assertFalse((n / ".local/share/icons/MyIcons/index.theme").exists())
         self.assertEqual(carry.read_favorites(n), [[":global", "org.kde.plasma.favorites.applications",
                                                      "applications:old.desktop"]])
+
+    def test_log(self):
+        carry.create_backup(list(carry.FILE_KEYS), self.backup, base=self.old)
+        old_log = carry.log_file(self.old).read_text()
+        self.assertIn("Backup saved", old_log)
+        self.assertIn(f"File: {self.backup}", old_log)
+        self.assertIn("Wallpaper: " + str(self.old / "Downloads/My Wallpaper.png"), old_log)
+        carry.restore_backup(self.backup, ["panels", "appearance"], base=self.new, log=lambda _m: None)
+        carry.restore_backup(carry.undo_file(self.new), ["panels", "appearance"], make_undo=False, base=self.new,
+                             log=lambda _m: None)
+        log = carry.log_file(self.new).read_text()
+        self.assertIn("  Restore\n", log)
+        self.assertIn("~/.config/plasma-org.kde.plasma.desktop-appletsrc", log)
+        self.assertIn("~/.local/share/icons/ (2 files)", log)
+        self.assertIn("Settings before the restore saved for Undo", log)
+        self.assertIn("Menu favorites: 1", log)
+        self.assertIn("Undo of the last restore", log)
+        self.assertIn("Removed (added by the restore being undone): ~/.config/plasma-org.kde.plasma.desktop-appletsrc",
+                      log)
+        self.assertNotIn("Backup saved", log)                  # the Undo copy isn't logged as a backup
+        broken = self.backup.with_name("broken.tar.gz")
+        broken.write_bytes(b"junk")
+        with self.assertRaises(carry.BackupError):
+            carry.restore_backup(broken, ["panels"], base=self.new, log=lambda _m: None)
+        self.assertIn("Restore FAILED", carry.log_file(self.new).read_text())
 
     def test_only_chosen_parts(self):
         carry.create_backup(["windows", "apps"], self.backup, base=self.old)

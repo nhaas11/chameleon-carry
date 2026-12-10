@@ -33,8 +33,31 @@ gets wrong:
 | Shortcuts | `kglobalshortcutsrc`, your command shortcuts (`net.local.*.desktop`) |
 | App settings | Dolphin and its Places, Konsole profiles, Kate, Okular, Gwenview, Spectacle, Ark |
 | Keyboard, mouse and region | `kxkbrc`, `kcminputrc`, `plasma-localerc` |
+| Your installed apps | A list (not the apps themselves): the openSUSE packages you installed, with their repositories, and your Flatpak apps |
 
 You choose which parts to back up, and again which parts to restore.
+
+## Reinstall your apps
+
+With **Your installed apps** ticked, the backup lists the apps you installed yourself: the openSUSE
+packages zypper records as chosen by you (not the ones pulled in as dependencies), with the repositories
+they came from, and your Flatpak apps. Hardware-specific packages (kernels, firmware, drivers) are left
+out.
+
+On the new PC, **Restore › Reinstall Apps…** shows only what that PC is missing: apps with a menu entry
+and Flatpak apps are ticked; other packages (tools, libraries) are listed but not ticked. A package from a
+repository the new PC doesn't have (such as Packman) adds that repository first, on the same openSUSE
+version only; Flathub is added when needed. The installs run in a terminal window, where zypper and
+Flatpak show what they'll do and ask first, and where a new repository asks you to trust its key.
+
+## Log
+
+Every backup, restore, undo and app reinstall is recorded in
+`~/.local/state/chameleon-carry/carry.log` (the **Log** tab: press **Show Log**): which backup, which parts,
+which settings files were replaced (files inside theme and font folders are counted per folder), where
+wallpapers went, the Undo copy, problems and missing widgets, and for app reinstalls the apps chosen and
+the result of each command. When the log passes 1 MB it moves to `carry.log.1`. It holds file names and
+app names only, never file contents.
 
 ## Use it
 
